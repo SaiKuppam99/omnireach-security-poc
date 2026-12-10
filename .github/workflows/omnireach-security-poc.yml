@@ -1,0 +1,200 @@
+name: OmniReach Security Assessment POC
+
+on:
+  workflow_dispatch:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  sast:
+    name: Semgrep SAST
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Semgrep
+        run: python -m pip install semgrep
+      - name: Run Semgrep
+        run: |
+          mkdir -p security-reports
+          semgrep scan \
+            --error \
+            --config p/owasp-top-ten \
+            --metrics off \
+            --json \
+            --output security-reports/semgrep.json \
+            .
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: semgrep-report
+          path: security-reports/semgrep.json
+
+  dependencies:
+    name: Trivy SCA and SBOM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Trivy vulnerability scan
+        uses: aquasecurity/trivy-action@0.33.1
+        with:
+          scan-type: fs
+          scan-ref: .
+          format: json
+          output: trivy-results.json
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+      - name: Generate CycloneDX SBOM
+        uses: aquasecurity/trivy-action@0.33.1
+        with:
+          scan-type: fs
+          scan-ref: .
+          format: cyclonedx
+          output: sbom.cdx.json
+          exit-code: '0'
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dependency-and-sbom-reports
+          path: |
+            trivy-results.json
+            sbom.cdx.json
+
+  iac:
+    name: Checkov IaC
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Checkov
+        run: python -m pip install checkov
+      - name: Run Checkov
+        run: |
+          mkdir -p security-reports
+          checkov -d terraform \
+            --framework terraform \
+            --output json \
+            > security-reports/checkov.json
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: checkov-report
+          path: security-reports/checkov.json
+
+  secrets:
+    name: Gitleaks Secrets Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Gitleaks
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download             --repo gitleaks/gitleaks             --pattern 'gitleaks_*_linux_x64.tar.gz'             --dir /tmp
+          tar -xzf /tmp/gitleaks_*_linux_x64.tar.gz             -C /tmp gitleaks
+          sudo install /tmp/gitleaks /usr/local/bin/gitleaks
+
+      - name: Scan repository snapshot and create sanitized report
+        shell: bash
+        run: |
+          mkdir -p security-reports
+
+          set +e
+          gitleaks dir .             --report-format json             --report-path /tmp/omnireach-gitleaks-private.json             --exit-code 2             --no-banner             --quiet
+          result=$?
+          set -e
+
+          python3 - <<'PYTHON'
+          import json
+          from pathlib import Path
+
+          raw = Path("/tmp/omnireach-gitleaks-private.json")
+          findings = json.loads(raw.read_text()) if raw.exists() else []
+          findings = findings or []
+
+          sanitized = []
+          for finding in findings:
+              sanitized.append({
+                  "rule": finding.get("RuleID"),
+                  "file": finding.get("File"),
+                  "start_line": finding.get("StartLine"),
+                  "end_line": finding.get("EndLine"),
+                  "description": finding.get("Description"),
+                  "secret": "[REDACTED]"
+              })
+
+          output = Path("security-reports/gitleaks-sanitized.json")
+          output.write_text(json.dumps({
+              "scanner": "Gitleaks",
+              "finding_count": len(sanitized),
+              "findings": sanitized
+          }, indent=2))
+
+          print(f"Gitleaks candidate findings: {len(sanitized)}")
+          print("Sanitized report generated.")
+          PYTHON
+
+          exit "$result"
+
+      - name: Upload sanitized Gitleaks report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gitleaks-sanitized-report
+          path: security-reports/gitleaks-sanitized.json
+          if-no-files-found: warn
+
+  dast:
+    name: OWASP ZAP Baseline DAST
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Juice Shop
+        run: docker build -t omnireach-juice-shop:poc .
+
+      - name: Start Juice Shop
+        run: |
+          docker run -d \
+            --name omnireach-juice-shop \
+            -p 127.0.0.1:3001:3000 \
+            omnireach-juice-shop:poc
+
+      - name: Wait for application
+        run: |
+          for _ in $(seq 1 60); do
+            if curl --fail --silent http://127.0.0.1:3001/ > /dev/null; then
+              echo "Juice Shop is ready"
+              exit 0
+            fi
+            sleep 5
+          done
+          docker logs omnireach-juice-shop
+          exit 1
+
+      - name: Run ZAP baseline
+        run: |
+          mkdir -p security-reports
+          chmod 777 security-reports
+
+          docker run --rm \
+            --network host \
+            -v "$PWD/security-reports:/zap/wrk:rw" \
+            ghcr.io/zaproxy/zaproxy:stable \
+            zap-baseline.py \
+            -t http://127.0.0.1:3001 \
+            -J zap-baseline.json \
+            -r zap-baseline.html \
+            -I
+
+      - name: Upload ZAP reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zap-baseline-reports
+          path: |
+            security-reports/zap-baseline.json
+            security-reports/zap-baseline.html
+          if-no-files-found: warn
