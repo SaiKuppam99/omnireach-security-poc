@@ -37,7 +37,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Run Trivy vulnerability scan
-        uses: aquasecurity/trivy-action@0.33.1
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: fs
           scan-ref: .
@@ -46,7 +46,8 @@ jobs:
           severity: HIGH,CRITICAL
           exit-code: '1'
       - name: Generate CycloneDX SBOM
-        uses: aquasecurity/trivy-action@0.33.1
+        if: always()
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: fs
           scan-ref: .
@@ -101,7 +102,7 @@ jobs:
           mkdir -p security-reports
 
           set +e
-          gitleaks dir .             --report-format json             --report-path /tmp/omnireach-gitleaks-private.json             --exit-code 2             --no-banner             --quiet
+          gitleaks dir .             --report-format json             --report-path /tmp/omnireach-gitleaks-private.json             --exit-code 2             --no-banner             --redact=100 --log-level error
           result=$?
           set -e
 
