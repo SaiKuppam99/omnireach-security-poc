@@ -187,7 +187,7 @@ jobs:
             -t http://127.0.0.1:3001 \
             -J zap-baseline.json \
             -r zap-baseline.html \
-            -I
+           
 
       - name: Upload ZAP reports
         if: always()
